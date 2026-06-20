@@ -1,6 +1,6 @@
 # Zeus — Bipedal Robot ROS 2 Workspace
 
-Zeus is a 10-DOF bipedal robot controlled from a Raspberry Pi 4B running ROS 2 Jazzy.
+Zeus is a 10-DOF bipedal robot controlled from a Jetson Orin Nano running ROS 2 Jazzy.
 This workspace contains every package needed to go from raw sensor hardware to
 a full state estimate that a walking controller can consume.
 
@@ -10,27 +10,28 @@ a full state estimate that a walking controller can consume.
 
 | Hardware | Details |
 |----------|---------|
-| **Compute** | Raspberry Pi 4B, `linux-raspi-realtime` kernel (PREEMPT_RT) |
+| **Compute** | NVIDIA Jetson Orin Nano (8 GB), Ubuntu 20.04 + JetPack 5.x |
 | **Actuators** | 10 × ODrive S1 brushless motor drivers, 5 per CAN bus |
-| **CAN-FD HAT** | Waveshare dual-channel CAN-FD HAT (MCP2518FD chip, Mode A) — SPI0 + SPI1 |
-| **After-spring encoders** | 4 × AS5048A 13-bit magnetic encoders, SPI3 daisy-chain on `/dev/spidev3.0` (SEA joints only) |
-| **IMU** | Adafruit BNO085, SHTP protocol over hardware UART `/dev/ttyAMA0` at 3 Mbaud |
-| **Contact switches** | 4 × mechanical switches wired directly to Raspberry Pi GPIO pins |
-| **CAN buses** | 2 × SocketCAN (`can_odrive` / `can1`), CAN-FD at 5 Mbps data rate |
+| **CAN adapters** | 2 × MKS CANable USB-to-CAN Pro (candlelight / gs_usb firmware) — one per USB port |
+| **After-spring encoders** | 4 × AS5048A 13-bit magnetic encoders, SPI1 daisy-chain on `/dev/spidev0.0` (SEA joints only) |
+| **IMU** | Adafruit BNO085, SHTP protocol over hardware UART `/dev/ttyTHS0` at 3 Mbaud |
+| **Contact switches** | 4 × mechanical switches wired to Jetson Orin Nano 40-pin GPIO header |
+| **CAN buses** | 2 × SocketCAN (`can_odrive` / `can1`), CAN-FD at 1 Mbps nominal / 5 Mbps data rate |
 
-> **PREEMPT_RT kernel is required.** The controller manager runs a FIFO-50 RT thread at 1 kHz.
-> Without the realtime kernel, SPI interrupt handlers can hold locks for 8+ ms and cause
-> constant overruns. Install with: `sudo apt install linux-raspi-realtime`
+> **Real-time scheduling:** The controller manager runs a FIFO-50 RT thread at 1 kHz.
+> Jetson Orin Nano ships with a PREEMPT-capable kernel in JetPack 5.x — no extra kernel needed.
+> If you see persistent overruns, check `sudo cyclictest -l 1000000 -m -n -p 99` latency.
 
-### CAN Bus Note — TX vs RX speeds
+### CAN Bus Note — USB CANable Pro (gs_usb firmware)
 
-The Waveshare HAT uses MCP2518FD chips over SPI. Under sustained CAN-FD TX at 5 Mbps
-(1 kHz × 5 actuators), the MCP2518FD SPI driver experiences an interrupt storm that deadlocks
-the Pi. The workaround:
+The MKS CANable USB-to-CAN Pro adapters use the `gs_usb` kernel module (candlelight/geschwister-schneider firmware). They appear as native SocketCAN interfaces (`can0`, `can1`) and support full CAN-FD TX and RX at 5 Mbps — no SPI interrupt storms, no workarounds needed.
 
-- **Pi → ODrive (Set_Input_Pos):** Classic CAN frames at **1 Mbps** — stable at 1 kHz
-- **ODrive → Pi (encoder, torque):** CAN-FD frames at **5 Mbps** data phase — received fine
-- The CAN interface is still brought up with `fd on` so the socket can receive FD frames
+- **Jetson → ODrive (`Set_Input_Pos`):** CAN-FD frame with `CANFD_BRS` flag at 5 Mbps data rate
+- **ODrive → Jetson (encoder, torque):** CAN-FD frames at 5 Mbps data rate
+- Both buses run at: `bitrate 1000000 dbitrate 5000000 fd on` (1 Mbps arbitration, 5 Mbps data)
+
+> The `gs_usb` module is included in the Jetson kernel. Plug in the CANable, run `lsusb` and
+> confirm the device shows up, then `ip link` should list `can0` and `can1`.
 
 ### Leg and Joint Mapping
 
@@ -52,28 +53,49 @@ Joint index │ Actuator          │ CAN bus    │ ODrive node ID │ Type │
 SEA = Series Elastic Actuator — spring deflection measured by AS5048A gives `after_spring_angle`.
 QDD = Quasi Direct Drive — no spring; output angle equals gearbox output reported by ODrive (`load_encoder_position × 2π rad`).
 
-### CAN Interface Naming
+### CAN Interface Naming — USB CANable udev Rules
 
-The Waveshare HAT has two MCP2518FD channels. Kernel enumeration order is
-non-deterministic across reboots. A udev rule pins the first channel to a stable name:
-
-```
-/etc/udev/rules.d/99-can-odrive.rules:
-  SUBSYSTEM=="net", ACTION=="add", KERNELS=="spi0.0", NAME="can_odrive"
-```
-
-All launch files and scripts use `can_odrive` as the interface name.
-
-### Contact Switch GPIO Pins (BCM numbering)
+Two USB CANable adapters can enumerate as `can0`/`can1` in any order across reboots. Pin them to stable names using udev, matching by USB port path (adjust `1-X.Y` to whatever `udevadm info` shows for each dongle):
 
 ```
-Switch            │ GPIO pin │ Physical pin
-──────────────────┼──────────┼─────────────
-left_toe_switch   │    4     │  Pin 7
-left_heel_switch  │    5     │  Pin 29
-right_toe_switch  │    6     │  Pin 31
-right_heel_switch │   13     │  Pin 33
+# /etc/udev/rules.d/99-can.rules
+SUBSYSTEM=="net", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
+  KERNELS=="*-1.1:*", NAME="can_odrive"
+SUBSYSTEM=="net", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="606f", \
+  KERNELS=="*-1.2:*", NAME="can1"
 ```
+
+Find the correct KERNELS path for each dongle:
+```bash
+udevadm info /sys/class/net/can0 | grep KERNELS
+```
+
+Reload and test: `sudo udevadm control --reload && sudo udevadm trigger`
+
+All launch files and scripts use `can_odrive` (joints 0-4) and `can1` (joints 5-9).
+
+### Contact Switch GPIO Pins (Jetson Orin Nano 40-pin header)
+
+```
+Switch            │ Header pin │ sysfs GPIO (JetPack 5.x) │ Notes
+──────────────────┼────────────┼──────────────────────────┼────────────────────────
+left_toe_switch   │  Pin 11    │  493                      │ GPIO01 — verify below
+left_heel_switch  │  Pin 13    │  492                      │ GPIO11 — verify below
+right_toe_switch  │  Pin 15    │  490                      │ GPIO12 — verify below
+right_heel_switch │  Pin 16    │  489                      │ GPIO50 — verify below
+```
+
+> **Verify GPIO numbers on your board before first boot.** Sysfs GPIO numbers can shift between
+> JetPack versions because the tegra234-gpio chip base address is not fixed:
+> ```bash
+> # Find the base offset of the main GPIO chip
+> grep -r . /sys/class/gpio/gpiochip*/label 2>/dev/null
+> cat /sys/kernel/debug/gpio 2>/dev/null | grep -E "gpio-[0-9]+ .*(PP|PQ|PH|PN)\."
+> # Or install Jetson.GPIO and check the pin map:
+> python3 -c "import Jetson.GPIO as GPIO; GPIO.setmode(GPIO.BOARD); \
+>   [print(f'Pin {p}:', GPIO.gpio_function(p)) for p in [11,13,15,16]]"
+> ```
+> Update `gpio_pin` params in `zeus_ros2_control.xacro` if numbers differ.
 
 ---
 
@@ -165,7 +187,7 @@ Sensor fusion publish:       100 Hz
 ## Package Layout
 
 ```
-zeus_26/
+nexus_final_ws/
 ├── zeus/                       Metapackage (groups all other packages)
 ├── zeus_can_interface/         Low-level SocketCAN driver for ODrive CAN messages
 ├── zeus_hardware_interface/    ROS 2 control hardware plugin — the main hardware bridge
@@ -228,10 +250,8 @@ Key files:
 
 #### AS5048A Encoder Chain
 
-4 encoders daisy-chained on **SPI3** (`/dev/spidev3.0`), covering the 4 SEA joints only
-(left/right hip_pitch and knee_pitch). SPI3 is used because the CAN-FD HAT in Mode A
-physically owns SPI0 (can_odrive) and SPI1 (can1) for its CAN links.
-SPI3 must be enabled by adding `dtoverlay=spi3-1cs` to `/boot/firmware/config.txt`.
+4 encoders daisy-chained on **Jetson SPI1** (`/dev/spidev0.0`), covering the 4 SEA joints only
+(left/right hip_pitch and knee_pitch).
 
 QDD joints (hip_roll, ankle_pitch, waist) have no spring and therefore no AS5048A encoder;
 their output angle is read directly from the ODrive via CAN (`load_encoder_position`, turns).
@@ -240,20 +260,28 @@ Each encoder returns a 13-bit angle (0–8191 counts = 0–2π radians). The dri
 in one 8-byte SPI burst, applies parity checking, and runs a small first-order low-pass
 filter (α = 0.2) to reduce noise.
 
-SPI3 wiring:
+**Enable SPI1 on Jetson Orin Nano:**
+```bash
+sudo /opt/nvidia/jetson-io/jetson-io.py
+# Navigate: Configure Jetson 40-pin header → Configure header pins manually
+# Enable: SPI1 (MOSI/MISO/SCK/CS0) → save and reboot
+ls /dev/spidev0.0   # should appear after reboot
 ```
-MOSI → GPIO2  (Pin 3)
-MISO → GPIO1  (Pin 28)
-SCLK → GPIO3  (Pin 5)
-CS0  → GPIO0  (Pin 27)   master chip-select for the daisy-chain
+
+SPI1 wiring (Jetson Orin Nano 40-pin header):
+```
+MOSI → Pin 19  (SPI1_MOSI)
+MISO → Pin 21  (SPI1_MISO)
+SCLK → Pin 23  (SPI1_CLK)
+CS0  → Pin 24  (SPI1_CS0)   master chip-select for the daisy-chain
 ```
 
 #### BNO085 IMU
 
-The BNO085 is driven over **hardware UART** (`/dev/ttyAMA0`). SPI0 and SPI1 are occupied by
-the CAN-FD HAT, so the IMU uses the dedicated UART on GPIO14/15.
+The BNO085 is driven over **hardware UART** (`/dev/ttyTHS0`), which is Jetson Orin Nano's
+UART1 exposed on the 40-pin header.
 
-The SHTP packet framing is identical to the SPI variant. The driver opens `/dev/ttyAMA0`
+The SHTP packet framing is identical to the SPI variant. The driver opens `/dev/ttyTHS0`
 at 3 Mbaud in raw mode, streams SHTP packets from the UART RX FIFO, and accumulates partial
 packets in an internal buffer between `read()` calls.
 
@@ -262,16 +290,19 @@ Three report types enabled at startup:
 - Linear acceleration (gravity-removed) → `linear_acceleration.{x,y,z}`
 - Gyroscope → `angular_velocity.{x,y,z}`
 
-UART wiring:
+**Enable UART on Jetson:** `/dev/ttyTHS0` is available by default on Jetson Orin Nano — no extra
+configuration needed. If the device does not appear, check `ls /dev/ttyTHS*`.
+
+UART wiring (Jetson Orin Nano 40-pin header):
 ```
-TX (Pi → IMU RX) → GPIO14  (Pin 8)
-RX (Pi ← IMU TX) → GPIO15  (Pin 10)
-RESET            → GPIO25  (Pin 22)   optional but recommended
+TX (Jetson → IMU RX) → Pin 8   (UART1_TXD)
+RX (Jetson ← IMU TX) → Pin 10  (UART1_RXD)
+RESET (optional)     → any free GPIO pin; set imu_reset_gpio=-1 in xacro to disable
 ```
 
 Default config in `zeus_ros2_control.xacro`:
 ```
-/dev/ttyAMA0   3000000 baud   RESET=GPIO25   report_interval=2500µs (400 Hz)
+/dev/ttyTHS0   3000000 baud   RESET=disabled (imu_reset_gpio=-1)   report_interval=2500µs (400 Hz)
 ```
 
 #### Mechanical Contact Switches
@@ -389,7 +420,7 @@ T_hip_offset → Ry(hip_pitch) → Rx(hip_roll) → translate(0, 0, -thigh_lengt
 Full build from workspace root:
 
 ```bash
-cd ~/zeus_26
+cd ~/nexus_final_ws
 source /opt/ros/jazzy/setup.bash
 colcon build
 source install/setup.bash
@@ -478,7 +509,7 @@ Terminal 2: ros2 run zeus_bringup single_joint_commander.py
     └── hw_commands_[0] is not NaN?
           vel_ff = (hw_commands_[0] - prev_hw_commands_[0]) × 1000  [rev/s]
           send_position_target(node_id=0, position=hw_commands_[0], vel_ff=vel_ff)
-          → classic CAN frame (16 bytes) → MCP2518FD → CAN bus → ODrive
+          → CAN-FD frame (72 bytes, CANFD_BRS) → MKS CANable Pro → CAN bus → ODrive
 ```
 
 ### URDF / hardware config
@@ -563,29 +594,29 @@ odrv0.save_configuration()
 ### Step-by-step: bring up and run
 
 ```bash
-# 1. Bring up CAN interface (do this once after every reboot)
+# 1. Bring up CAN interface — MKS CANable Pro USB adapter (do once per reboot)
 sudo ip link set can_odrive down 2>/dev/null; true
 sudo ip link set can_odrive up type can bitrate 1000000 dbitrate 5000000 fd on restart-ms 100
 sudo ip link set can_odrive txqueuelen 100
 
 # 2. (Optional) Verify ODrive is alive and healthy
-source /opt/ros/jazzy/setup.bash && source ~/zeus_26/install/setup.bash
-python3 ~/zeus_26/zeus_bringup/scripts/odrive_diag.py
+source /opt/ros/jazzy/setup.bash && source ~/nexus_final_ws/install/setup.bash
+python3 ~/nexus_final_ws/zeus_bringup/scripts/odrive_diag.py
 
 # 3. Terminal 1 — launch the full ROS stack
-source /opt/ros/jazzy/setup.bash && source ~/zeus_26/install/setup.bash
+source /opt/ros/jazzy/setup.bash && source ~/nexus_final_ws/install/setup.bash
 ros2 launch zeus_bringup single_joint_test.launch.py
 # Wait for: "Successful set up FIFO RT scheduling policy with priority 50"
 # and:      "Configured and activated forward_command_controller"
 
 # 4. Terminal 2 — run the gait trajectory commander
-source /opt/ros/jazzy/setup.bash && source ~/zeus_26/install/setup.bash
+source /opt/ros/jazzy/setup.bash && source ~/nexus_final_ws/install/setup.bash
 ros2 run zeus_bringup single_joint_commander.py
 # Watch for: "[5/5] HOME SET" and "ODrive confirmed: CLOSED_LOOP_CONTROL"
 # Motor will oscillate ±20° at ~1.11 Hz
 
 # 5. Terminal 3 — record and plot tracking performance (optional)
-source /opt/ros/jazzy/setup.bash && source ~/zeus_26/install/setup.bash
+source /opt/ros/jazzy/setup.bash && source ~/nexus_final_ws/install/setup.bash
 ros2 run zeus_bringup trajectory_plotter.py 10   # records 10 s
 # Plot saved to /tmp/trajectory_plot.png
 # Copy to laptop: scp vismay@<pi-ip>:/tmp/trajectory_plot.png .
@@ -606,13 +637,16 @@ ros2 run zeus_bringup trajectory_plotter.py 10   # records 10 s
 
 ### 1. Bring up CAN buses
 
+Plug both MKS CANable Pro adapters into USB before running. After udev rules are in place they
+appear as `can_odrive` and `can1`.
+
 ```bash
-# Primary CAN bus (ODrive joints 0-4)
+# Primary CAN bus — MKS CANable #1 (ODrive joints 0-4)
 sudo ip link set can_odrive down 2>/dev/null; true
 sudo ip link set can_odrive up type can bitrate 1000000 dbitrate 5000000 fd on restart-ms 100
 sudo ip link set can_odrive txqueuelen 100
 
-# Secondary CAN bus (ODrive joints 5-9)
+# Secondary CAN bus — MKS CANable #2 (ODrive joints 5-9)
 sudo ip link set can1 down 2>/dev/null; true
 sudo ip link set can1 up type can bitrate 1000000 dbitrate 5000000 fd on restart-ms 100
 sudo ip link set can1 txqueuelen 100
@@ -621,14 +655,14 @@ sudo ip link set can1 txqueuelen 100
 ### 2. Launch the full hardware stack
 
 ```bash
-source /opt/ros/jazzy/setup.bash && source ~/zeus_26/install/setup.bash
+source /opt/ros/jazzy/setup.bash && source ~/nexus_final_ws/install/setup.bash
 ros2 launch zeus_bringup hardware.launch.py
 ```
 
 ### 3. Launch sensor fusion (in a second terminal)
 
 ```bash
-source /opt/ros/jazzy/setup.bash && source ~/zeus_26/install/setup.bash
+source /opt/ros/jazzy/setup.bash && source ~/nexus_final_ws/install/setup.bash
 ros2 launch zeus_sensor_fusion sensor_fusion.launch.py
 ```
 
@@ -683,8 +717,8 @@ ros2 control list_hardware_interfaces
 ros2 control list_controllers
 
 # Check CAN bus is up and ODrive is broadcasting
-candump can_odrive                          # should see 0x001, 0x009, 0x01C frames
-python3 ~/zeus_26/zeus_bringup/scripts/odrive_diag.py   # prints axis state + errors
+candump can_odrive                             # should see 0x001, 0x009, 0x01C frames
+python3 ~/nexus_final_ws/zeus_bringup/scripts/odrive_diag.py   # prints axis state + errors
 
 # Joint and sensor states
 ros2 topic echo /dynamic_joint_states
@@ -702,11 +736,11 @@ cat /sys/class/gpio/gpio6/value     # right_toe
 cat /sys/class/gpio/gpio13/value    # right_heel
 
 # IMU UART stream
-stty -F /dev/ttyAMA0 3000000 raw
-hexdump -C /dev/ttyAMA0 | head -20    # should show SHTP packets at 400 Hz
+stty -F /dev/ttyTHS0 3000000 raw
+hexdump -C /dev/ttyTHS0 | head -20    # should show SHTP packets at 400 Hz
 
-# Verify SPI3 encoder device
-ls /dev/spidev3.0    # requires dtoverlay=spi3-1cs in /boot/firmware/config.txt
+# Verify SPI1 encoder device (requires jetson-io SPI1 enable + reboot)
+ls /dev/spidev0.0
 ```
 
 ---
@@ -714,33 +748,31 @@ ls /dev/spidev3.0    # requires dtoverlay=spi3-1cs in /boot/firmware/config.txt
 ## Hardware Wiring Summary
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                      Raspberry Pi 4B                            │
-│                                                                 │
-│  SPI0 (GPIO8/9/10/11) ──► CAN-FD HAT ──► can_odrive (CAN-FD)  │
-│  SPI1 (GPIO18/19/20/21)─► CAN-FD HAT ──► can1      (CAN-FD)   │
-│                                                                 │
-│  SPI3 (GPIO0/1/2/3)   ──► AS5048A daisy-chain (4 SEA encoders) │
-│                              /dev/spidev3.0                     │
-│                                                                 │
-│  UART0 GPIO14 (TX) ────────► BNO085 RX                         │
-│  UART0 GPIO15 (RX) ◄──────── BNO085 TX    /dev/ttyAMA0         │
-│  GPIO25           ─────────► BNO085 RESET                      │
-│                                                                 │
-│  GPIO4  (Pin  7) ──► left_toe_switch                           │
-│  GPIO5  (Pin 29) ──► left_heel_switch                          │
-│  GPIO6  (Pin 31) ──► right_toe_switch                          │
-│  GPIO13 (Pin 33) ──► right_heel_switch                         │
-└─────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                    Jetson Orin Nano (40-pin header)                  │
+│                                                                      │
+│  USB port 1 ──► MKS CANable Pro ──► can_odrive  (joints 0-4, CAN-FD)│
+│  USB port 2 ──► MKS CANable Pro ──► can1        (joints 5-9, CAN-FD)│
+│                                                                      │
+│  SPI1  Pin 19 (MOSI) ─┐                                             │
+│        Pin 21 (MISO) ─┤─► AS5048A daisy-chain (4 SEA encoders)     │
+│        Pin 23 (CLK)  ─┤     /dev/spidev0.0                          │
+│        Pin 24 (CS0)  ─┘                                             │
+│                                                                      │
+│  UART1 Pin  8 (TXD) ────────► BNO085 RX                             │
+│        Pin 10 (RXD) ◄──────── BNO085 TX   /dev/ttyTHS0              │
+│                                                                      │
+│  Pin 11 (GPIO01) ──► left_toe_switch   (sysfs GPIO 493)             │
+│  Pin 13 (GPIO11) ──► left_heel_switch  (sysfs GPIO 492)             │
+│  Pin 15 (GPIO12) ──► right_toe_switch  (sysfs GPIO 490)             │
+│  Pin 16 (GPIO50) ──► right_heel_switch (sysfs GPIO 489)             │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
 All device paths, GPIO numbers, and baud rates can be overridden in
 [zeus_description/urdf/zeus_ros2_control.xacro](zeus_description/urdf/zeus_ros2_control.xacro).
 
-> **Raspberry Pi config.txt** — SPI3 is not enabled by default. Add to `/boot/firmware/config.txt`:
-> ```
-> dtoverlay=spi3-1cs
-> ```
+> **Enable SPI1** via `sudo /opt/nvidia/jetson-io/jetson-io.py` before first boot — see AS5048A section above.
 
 ---
 
@@ -749,9 +781,8 @@ All device paths, GPIO numbers, and baud rates can be overridden in
 - `zeus_gazebo` is a scaffold — simulation is not functional yet.
 - `zeus_control_interface/rl_policy_node.py` is a placeholder — no RL policy loaded yet.
 - Link lengths in `zeus_sensor_fusion/config/kinematics.yaml` are placeholders.
-- SPI3 requires `dtoverlay=spi3-1cs` in `/boot/firmware/config.txt`.
-- CAN TX from Pi to ODrive uses classic CAN (1 Mbps) not CAN-FD, due to MCP2518FD SPI driver
-  instability at 5 Mbps TX under 1 kHz load. For 5 actuators on one bus, this limits TX bandwidth
-  to ~65% utilisation — consider splitting 3+2 across both CAN ports.
+- SPI1 must be enabled via `jetson-io.py` before first use — see AS5048A section.
+- GPIO sysfs numbers for contact switches must be verified on the actual Jetson board — see Contact Switch section.
 - ODrive position commands are in revolutions (ODrive native units). Calibrate each axis in
   odrivetool before commanding motion.
+- IMU RESET pin is disabled by default (`imu_reset_gpio=-1`); wire a GPIO and set the param if hard-reset is needed.

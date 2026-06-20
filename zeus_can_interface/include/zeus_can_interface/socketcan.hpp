@@ -27,8 +27,8 @@ public:
     void close_port();
 
     // The 1 kHz target sender.
-    // Uses the ODESC 'Set_Input_Pos' command which works perfectly with INPUT_MODE_POS_FILTER.
-    // Sends classic CAN frame — ODrive S1 defaults to classic CAN mode.
+    // Uses the ODESC 'Set_Input_Pos' command with INPUT_MODE_PASSTHROUGH.
+    // Sends a CAN-FD frame with CANFD_BRS (bit-rate switch to 5 Mbps data phase).
     bool send_position_target(uint32_t node_id, float position, float vel_ff = 0.0f, float torque_ff = 0.0f);
 
     // Set axis state (e.g. 8 = CLOSED_LOOP_CONTROL, 1 = IDLE)

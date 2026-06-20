@@ -13,7 +13,7 @@
       <param name="command_only_mode">true</param>
 
       <!-- SPI params are parsed by on_init even in command_only_mode; keep consistent -->
-      <param name="encoder_spi_device">/dev/spidev3.0</param>
+      <param name="encoder_spi_device">/dev/spidev0.0</param>
       <param name="encoder_spi_speed_hz">1000000</param>
       <param name="encoder_spi_mode">1</param>
       <param name="num_daisy_encoders">1</param>

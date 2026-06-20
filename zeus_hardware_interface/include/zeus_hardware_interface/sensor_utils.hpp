@@ -19,16 +19,16 @@ struct BNO085Sample
   bool has_angular_velocity = false;
 };
 
-// BNO085 driver using SHTP over hardware UART (GPIO14/15 on RPi 5).
+// BNO085 driver using SHTP over hardware UART (Jetson UART1 = /dev/ttyTHS0).
 // The SHTP packet framing is identical to the SPI variant; only the
 // transport layer changes: write() for TX, non-blocking read() for RX,
 // and a streaming accumulation buffer to handle partial receives.
 class BNO085UartReader
 {
 public:
-  // Open /dev/ttyAMAx at baud_rate, optionally hard-reset via reset_gpio,
-  // then enable rotation-vector, linear-acceleration, and gyroscope reports
-  // at the requested report_interval_us.
+  // Open device (e.g. /dev/ttyTHS0) at baud_rate, optionally hard-reset via reset_gpio
+  // (pass -1 to skip reset), then enable rotation-vector, linear-acceleration, and gyroscope
+  // reports at the requested report_interval_us.
   bool open_device(
     const std::string & device, uint32_t baud_rate,
     int reset_gpio, uint32_t report_interval_us);

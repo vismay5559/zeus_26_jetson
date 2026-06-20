@@ -49,7 +49,7 @@ bool SocketCANTransceiver::open_port(const std::string& interface_name)
         return false;
     }
 
-    // 4. Enable CAN FD frames so the socket can send/receive canfd_frame at 5 Mbps data phase.
+    // 4. Enable CAN-FD frames so the socket can send and receive canfd_frame at 5 Mbps data phase.
     // Without this, FD frames from the ODrive are silently dropped by the kernel.
     int enable_canfd = 1;
     if (setsockopt(socket_fd_, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable_canfd, sizeof(enable_canfd)) < 0) {
@@ -93,14 +93,14 @@ bool SocketCANTransceiver::send_position_target(uint32_t node_id, float position
 {
     if (!is_open_) return false;
 
-    // TX as classic CAN (1 Mbps). The MCP2518FD SPI driver deadlocks under sustained
-    // CAN-FD 5 Mbps TX on Pi due to SPI interrupt storms from retransmissions.
-    // Classic CAN is identical in content for 8-byte frames; the ODrive accepts it
-    // regardless of CAN-FD mode. RX (ODrive→Pi) still uses CAN-FD via read_frame().
-    struct can_frame frame;
+    // TX as CAN-FD with bit-rate switch (CANFD_BRS) — stable on USB CANable Pro at 5 Mbps.
+    // Content is identical to the classic CAN Set_Input_Pos payload (8 bytes).
+    // ODrive S1 accepts CAN-FD frames when the bus is configured in FD mode.
+    struct canfd_frame frame;
     std::memset(&frame, 0, sizeof(frame));
-    frame.can_id  = (node_id << 5) | ODESC_CMD_SET_INPUT_POS;
-    frame.can_dlc = 8;
+    frame.can_id = (node_id << 5) | ODESC_CMD_SET_INPUT_POS;
+    frame.len    = 8;
+    frame.flags  = CANFD_BRS;
 
     int16_t vel_int    = static_cast<int16_t>(vel_ff    * 1000.0f);
     int16_t torque_int = static_cast<int16_t>(torque_ff * 1000.0f);
@@ -109,8 +109,8 @@ bool SocketCANTransceiver::send_position_target(uint32_t node_id, float position
     pack_int16(vel_int,    frame.data, 4);
     pack_int16(torque_int, frame.data, 6);
 
-    int bytes_sent = write(socket_fd_, &frame, sizeof(struct can_frame));
-    if (bytes_sent != static_cast<int>(sizeof(struct can_frame))) {
+    int bytes_sent = write(socket_fd_, &frame, sizeof(struct canfd_frame));
+    if (bytes_sent != static_cast<int>(sizeof(struct canfd_frame))) {
         static int err_count = 0;
         if (++err_count <= 5) {
             std::cerr << "[socketcan] send_position_target FAILED: bytes_sent=" << bytes_sent
@@ -126,14 +126,15 @@ bool SocketCANTransceiver::send_axis_state(uint32_t node_id, uint32_t state)
 {
     if (!is_open_) return false;
 
-    struct can_frame frame;
+    struct canfd_frame frame;
     std::memset(&frame, 0, sizeof(frame));
-    frame.can_id  = (node_id << 5) | ODESC_CMD_SET_AXIS_STATE;
-    frame.can_dlc = 8;
+    frame.can_id = (node_id << 5) | ODESC_CMD_SET_AXIS_STATE;
+    frame.len    = 8;
+    frame.flags  = CANFD_BRS;
     std::memcpy(frame.data, &state, sizeof(state));  // uint32_t LE
 
-    int bytes_sent = write(socket_fd_, &frame, sizeof(struct can_frame));
-    return (bytes_sent == sizeof(struct can_frame));
+    int bytes_sent = write(socket_fd_, &frame, sizeof(struct canfd_frame));
+    return (bytes_sent == static_cast<int>(sizeof(struct canfd_frame)));
 }
 
 bool SocketCANTransceiver::read_frame(struct canfd_frame& frame)

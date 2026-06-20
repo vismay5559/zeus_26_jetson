@@ -37,7 +37,7 @@ private:
     std::size_t value_index = 0;
   };
 
-  // Mechanical switch connected directly to a Raspberry Pi GPIO pin (Linux sysfs interface).
+  // Mechanical switch read via Linux sysfs GPIO interface.
   struct GpioSwitch
   {
     std::string sensor_name;
@@ -87,14 +87,14 @@ private:
   sensor_utils::BNO085Sample last_imu_sample_;
   sensor_utils::BNO085UartReader imu_reader_;
 
-  // BNO085 UART configuration (GPIO14/15 → /dev/ttyAMA0, 3 Mbaud)
-  std::string imu_uart_device_ = "/dev/ttyAMA0";
+  // BNO085 UART configuration (Jetson UART1 → /dev/ttyTHS0, 3 Mbaud)
+  std::string imu_uart_device_ = "/dev/ttyTHS0";
   uint32_t imu_uart_baud_rate_ = 3000000;
   int imu_reset_gpio_ = -1;
   uint32_t imu_report_interval_us_ = 2500;
 
-  // AS5048A encoder daisy-chain — SPI3 (/dev/spidev3.0, CAN-FD HAT owns SPI0+SPI1)
-  std::string encoder_spi_device_ = "/dev/spidev3.0";
+  // AS5048A encoder daisy-chain — Jetson SPI1 (/dev/spidev0.0, 40-pin header pins 19/21/23/24)
+  std::string encoder_spi_device_ = "/dev/spidev0.0";
   int encoder_spi_fd_ = -1;
   uint32_t encoder_spi_speed_hz_ = 1000000;
   uint8_t encoder_spi_mode_ = 1;

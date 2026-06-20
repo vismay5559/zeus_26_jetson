@@ -10,9 +10,10 @@
       <param name="can1">can1</param>
 
       <!-- AS5048A Encoder Daisy-Chain SPI Configuration
-           Uses SPI3 (GPIO2/3/1/0) — SPI0 and SPI1 are owned by the CAN-FD HAT.
-           Activate with: dtoverlay=spi3-1cs in /boot/firmware/config.txt -->
-      <param name="encoder_spi_device">/dev/spidev3.0</param>
+           Uses Jetson Orin Nano SPI1 (40-pin header pins 19=MOSI, 21=MISO, 23=SCLK, 24=CS0).
+           Enable via: sudo /opt/nvidia/jetson-io/jetson-io.py → configure SPI1
+           Device appears as /dev/spidev0.0 after reboot. -->
+      <param name="encoder_spi_device">/dev/spidev0.0</param>
       <param name="encoder_spi_speed_hz">1000000</param>
       <param name="encoder_spi_mode">1</param>
       <param name="num_daisy_encoders">4</param>
@@ -24,13 +25,14 @@
       <param name="encoder_to_joint_map">0,2,5,7</param>
 
       <!-- BNO085 IMU UART Configuration
-           Hardware UART on GPIO14 (TX, Pin 8) / GPIO15 (RX, Pin 10) → /dev/ttyAMA0.
+           Jetson Orin Nano hardware UART1 on 40-pin header Pin 8 (TXD) / Pin 10 (RXD) → /dev/ttyTHS0.
            3 Mbaud keeps latency well under 1 ms at 400 Hz report rate.
-           RESET via GPIO25 (Pin 22); no INT pin needed on UART. -->
+           RESET via Jetson GPIO (sysfs number — see README for how to find it).
+           Set imu_reset_gpio to -1 to disable the reset pin if not wired. -->
       <param name="imu_sensor_name">imu</param>
-      <param name="imu_uart_device">/dev/ttyAMA0</param>
+      <param name="imu_uart_device">/dev/ttyTHS0</param>
       <param name="imu_uart_baud_rate">3000000</param>
-      <param name="imu_reset_gpio">25</param>
+      <param name="imu_reset_gpio">-1</param>
       <param name="imu_report_interval_us">2500</param>
     </hardware>
 
@@ -149,32 +151,39 @@
         <state_interface name="angular_velocity.z"/>
       </sensor>
 
-      <!-- Mechanical Contact Switches (direct GPIO, BCM pin numbering)
-           active_low="false" -> HIGH signal means contact detected (normally open, pull-down)
-           active_low="true"  -> LOW  signal means contact detected (normally closed, pull-up)
-           Pins: GPIO4 (Pin 7), GPIO5 (Pin 29), GPIO6 (Pin 31), GPIO13 (Pin 33)
+      <!-- Mechanical Contact Switches — Jetson Orin Nano 40-pin header (sysfs GPIO numbering)
+           active_low="false" -> HIGH signal means contact (normally open, external pull-down)
+           active_low="true"  -> LOW  signal means contact (normally closed, pull-up)
+
+           gpio_pin values are Linux sysfs GPIO numbers for Jetson Orin Nano (JetPack 5.x).
+           Physical header pins → sysfs GPIO:
+             Pin 11 (GPIO01) → 493   left_toe_switch
+             Pin 13 (GPIO11) → 492   left_heel_switch
+             Pin 15 (GPIO12) → 490   right_toe_switch
+             Pin 16 (GPIO50) → 489   right_heel_switch
+           !! VERIFY these numbers on your board before first boot — see README for the command.
       -->
       <sensor name="left_toe_switch">
         <state_interface name="contact"/>
-        <param name="gpio_pin">4</param>
+        <param name="gpio_pin">493</param>
         <param name="active_low">false</param>
       </sensor>
 
       <sensor name="left_heel_switch">
         <state_interface name="contact"/>
-        <param name="gpio_pin">5</param>
+        <param name="gpio_pin">492</param>
         <param name="active_low">false</param>
       </sensor>
 
       <sensor name="right_toe_switch">
         <state_interface name="contact"/>
-        <param name="gpio_pin">6</param>
+        <param name="gpio_pin">490</param>
         <param name="active_low">false</param>
       </sensor>
 
       <sensor name="right_heel_switch">
         <state_interface name="contact"/>
-        <param name="gpio_pin">13</param>
+        <param name="gpio_pin">489</param>
         <param name="active_low">false</param>
       </sensor>
 

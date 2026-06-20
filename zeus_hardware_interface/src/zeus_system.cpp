@@ -64,7 +64,7 @@ hardware_interface::CallbackReturn ZeusSystemHardware::on_init(
   imu_sensor_name_ = info_.hardware_parameters.count("imu_sensor_name") ?
     info_.hardware_parameters.at("imu_sensor_name") : "imu";
   imu_uart_device_ = info_.hardware_parameters.count("imu_uart_device") ?
-    info_.hardware_parameters.at("imu_uart_device") : "/dev/ttyAMA0";
+    info_.hardware_parameters.at("imu_uart_device") : "/dev/ttyTHS0";
   if (info_.hardware_parameters.count("imu_uart_baud_rate")) {
     imu_uart_baud_rate_ = static_cast<uint32_t>(std::stoul(
       info_.hardware_parameters.at("imu_uart_baud_rate")));
