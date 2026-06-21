@@ -3,6 +3,7 @@
 Zeus is a 10-DOF bipedal robot controlled from a Jetson Orin Nano running ROS 2 Jazzy.
 This workspace contains every package needed to go from raw sensor hardware to
 a full state estimate that a walking controller can consume.
+(just for testing)
 
 ---
 
