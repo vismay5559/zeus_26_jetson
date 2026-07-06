@@ -36,10 +36,13 @@ joint_state_broadcaster:
     # SEA joints (hip_pitch, knee_pitch) export after_spring_angle + load_encoder_position + torque_estimate.
     # QDD joints (hip_roll, ankle_pitch, waist) export only load_encoder_position + torque_estimate.
     # JointStateBroadcaster silently skips after_spring_angle for joints that do not declare it.
+    # actuator_fault: 0.0 = healthy, else OR'd bitmask visible on /dynamic_joint_states —
+    #   0x1 heartbeat stale, 0x2 telemetry stale, 0x4 ODrive axis_error, 0x8 CAN TX failing.
     interfaces:
       - after_spring_angle
       - load_encoder_position
       - torque_estimate
+      - actuator_fault
 
 imu_sensor_broadcaster:
   ros__parameters:

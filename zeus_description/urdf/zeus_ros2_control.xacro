@@ -41,6 +41,9 @@
              SEA (Series Elastic Actuator) → after_spring_angle + load_encoder_position + torque_estimate
              QDD (Quasi Direct Drive)      → load_encoder_position + torque_estimate only
                                              (output angle = gearbox output, read from ODrive)
+           All joints additionally export actuator_fault:
+             0.0 = healthy, else OR'd bitmask — 0x1 heartbeat stale (>25 ms), 0x2 telemetry
+             stale (>5 ms), 0x4 ODrive axis_error active, 0x8 CAN TX failing.
 
            joint_0  = left_hip_pitch    (can0, node 1)  SEA — AS5048A encoder #0
            joint_1  = left_hip_roll     (can0, node 2)  QDD
@@ -58,6 +61,7 @@
         <state_interface name="after_spring_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can0</param>
         <param name="node_id">1</param>
       </joint>
@@ -66,6 +70,7 @@
         <command_interface name="target_actuator_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can0</param>
         <param name="node_id">2</param>
       </joint>
@@ -75,6 +80,7 @@
         <state_interface name="after_spring_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can0</param>
         <param name="node_id">3</param>
       </joint>
@@ -83,6 +89,7 @@
         <command_interface name="target_actuator_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can0</param>
         <param name="node_id">4</param>
       </joint>
@@ -91,6 +98,7 @@
         <command_interface name="target_actuator_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can0</param>
         <param name="node_id">5</param>
       </joint>
@@ -100,6 +108,7 @@
         <state_interface name="after_spring_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can1</param>
         <param name="node_id">1</param>
       </joint>
@@ -108,6 +117,7 @@
         <command_interface name="target_actuator_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can1</param>
         <param name="node_id">2</param>
       </joint>
@@ -117,6 +127,7 @@
         <state_interface name="after_spring_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can1</param>
         <param name="node_id">3</param>
       </joint>
@@ -125,6 +136,7 @@
         <command_interface name="target_actuator_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can1</param>
         <param name="node_id">4</param>
       </joint>
@@ -133,6 +145,7 @@
         <command_interface name="target_actuator_angle"/>
         <state_interface name="load_encoder_position"/>
         <state_interface name="torque_estimate"/>
+        <state_interface name="actuator_fault"/>
         <param name="can_bus">can1</param>
         <param name="node_id">5</param>
       </joint>

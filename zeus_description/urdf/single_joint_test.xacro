@@ -29,6 +29,7 @@
       <state_interface name="after_spring_angle"/>
       <state_interface name="load_encoder_position"/>
       <state_interface name="torque_estimate"/>
+      <state_interface name="actuator_fault"/>
       <param name="can_bus">can_odrive</param>
       <param name="node_id">0</param>
     </joint>

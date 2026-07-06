@@ -16,6 +16,7 @@ joint_state_broadcaster:
       - after_spring_angle
       - load_encoder_position
       - torque_estimate
+      - actuator_fault
 
 single_actuator_command_controller:
   ros__parameters:

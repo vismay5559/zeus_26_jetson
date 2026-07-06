@@ -33,6 +33,82 @@ float read_float32_le(const uint8_t * data)
   return value;
 }
 
+uint32_t read_uint32_le(const uint8_t * data)
+{
+  uint32_t value = 0;
+  std::memcpy(&value, data, sizeof(value));
+  return value;
+}
+
+// ODrive S1 firmware 0.6.x ODrive.Error flags (heartbeat bytes 0-3).
+// NOTE: these are NOT the legacy v3.6 / fw 0.5.x axis error codes —
+// e.g. WATCHDOG_TIMER_EXPIRED is 0x01000000 here, not 0x400.
+struct OdriveErrorName
+{
+  uint32_t bit;
+  const char * name;
+};
+
+constexpr OdriveErrorName kOdriveErrorNames[] = {
+  {0x00000001, "INITIALIZING"},
+  {0x00000002, "SYSTEM_LEVEL"},
+  {0x00000004, "TIMING_ERROR"},
+  {0x00000008, "MISSING_ESTIMATE"},
+  {0x00000010, "BAD_CONFIG"},
+  {0x00000020, "DRV_FAULT"},
+  {0x00000040, "MISSING_INPUT"},
+  {0x00000100, "DC_BUS_OVER_VOLTAGE"},
+  {0x00000200, "DC_BUS_UNDER_VOLTAGE"},
+  {0x00000400, "DC_BUS_OVER_CURRENT"},
+  {0x00000800, "DC_BUS_OVER_REGEN_CURRENT"},
+  {0x00001000, "CURRENT_LIMIT_VIOLATION"},
+  {0x00002000, "MOTOR_OVER_TEMP"},
+  {0x00004000, "INVERTER_OVER_TEMP"},
+  {0x00008000, "VELOCITY_LIMIT_VIOLATION"},
+  {0x00010000, "POSITION_LIMIT_VIOLATION"},
+  {0x01000000, "WATCHDOG_TIMER_EXPIRED"},
+  {0x02000000, "ESTOP_REQUESTED"},
+  {0x04000000, "SPINOUT_DETECTED"},
+  {0x08000000, "BRAKE_RESISTOR_DISARMED"},
+  {0x10000000, "THERMISTOR_DISCONNECTED"},
+  {0x40000000, "CALIBRATION_ERROR"},
+};
+
+std::string decode_odrive_axis_error(uint32_t axis_error)
+{
+  if (axis_error == 0) {
+    return "none";
+  }
+  std::string names;
+  for (const auto & entry : kOdriveErrorNames) {
+    if (axis_error & entry.bit) {
+      if (!names.empty()) {
+        names += "|";
+      }
+      names += entry.name;
+    }
+  }
+  return names.empty() ? "UNKNOWN" : names;
+}
+
+const char * odrive_axis_state_name(uint8_t axis_state)
+{
+  switch (axis_state) {
+    case 0: return "UNDEFINED";
+    case 1: return "IDLE";
+    case 2: return "STARTUP_SEQUENCE";
+    case 3: return "FULL_CALIBRATION_SEQUENCE";
+    case 4: return "MOTOR_CALIBRATION";
+    case 6: return "ENCODER_INDEX_SEARCH";
+    case 7: return "ENCODER_OFFSET_CALIBRATION";
+    case 8: return "CLOSED_LOOP_CONTROL";
+    case 9: return "LOCKIN_SPIN";
+    case 10: return "ENCODER_DIR_FIND";
+    case 11: return "HOMING";
+    default: return "UNKNOWN";
+  }
+}
+
 // Write a string to a sysfs file (returns true on success).
 bool sysfs_write(const std::string & path, const std::string & value)
 {
@@ -103,6 +179,15 @@ hardware_interface::CallbackReturn ZeusSystemHardware::on_init(
   current_interpolated_targets_.assign(joint_count, std::numeric_limits<double>::quiet_NaN());
   prev_hw_commands_.assign(joint_count, std::numeric_limits<double>::quiet_NaN());
   spi_positions_buffer_.assign(joint_count, 0.0);
+
+  actuator_faults_.assign(joint_count, 0.0);
+  last_heartbeat_rx_s_.assign(joint_count, std::numeric_limits<double>::quiet_NaN());
+  last_encoder_rx_s_.assign(joint_count, std::numeric_limits<double>::quiet_NaN());
+  last_torque_rx_s_.assign(joint_count, std::numeric_limits<double>::quiet_NaN());
+  odrive_axis_errors_.assign(joint_count, 0u);
+  odrive_axis_states_.assign(joint_count, 0u);
+  tx_fail_counts_.assign(joint_count, 0u);
+  prev_fault_masks_.assign(joint_count, 0u);
 
   // Pre-allocate zero-copy SPI buffers (0xFF triggers angle read)
   spi_tx_buffer_.assign(num_daisy_encoders_ * 2, 0xFF);
@@ -322,8 +407,8 @@ std::vector<hardware_interface::StateInterface> ZeusSystemHardware::export_state
   state_interfaces.reserve(total_joint_si + sensor_state_indices_.size());
 
   // Export only the state interfaces that are declared in the URDF for each joint.
-  // SEA joints declare after_spring_angle + load_encoder_position + torque_estimate.
-  // QDD joints declare only load_encoder_position + torque_estimate.
+  // SEA joints declare after_spring_angle + load_encoder_position + torque_estimate + actuator_fault.
+  // QDD joints declare only load_encoder_position + torque_estimate + actuator_fault.
   for (std::size_t i = 0; i < info_.joints.size(); ++i) {
     for (const auto & si : info_.joints[i].state_interfaces) {
       if (si.name == "after_spring_angle") {
@@ -335,6 +420,9 @@ std::vector<hardware_interface::StateInterface> ZeusSystemHardware::export_state
       } else if (si.name == "torque_estimate") {
         state_interfaces.emplace_back(
           info_.joints[i].name, "torque_estimate", &odrive_torque_estimates_[i]);
+      } else if (si.name == "actuator_fault") {
+        state_interfaces.emplace_back(
+          info_.joints[i].name, "actuator_fault", &actuator_faults_[i]);
       }
     }
   }
@@ -364,6 +452,31 @@ std::vector<hardware_interface::CommandInterface> ZeusSystemHardware::export_com
 hardware_interface::CallbackReturn ZeusSystemHardware::on_activate(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
+  // Fresh fault state on every activation — this is the (only) recovery path
+  // from a latched full stop. The gate re-arms only once all joints are healthy
+  // again, and commands are re-NaN'd so nothing is sent until the commander
+  // publishes fresh targets.
+  estop_latched_ = false;
+  fault_gate_armed_ = false;
+  estop_idle_resend_cycles_ = 0;
+  std::fill(actuator_faults_.begin(), actuator_faults_.end(), 0.0);
+  std::fill(prev_fault_masks_.begin(), prev_fault_masks_.end(), static_cast<uint8_t>(0));
+  std::fill(odrive_axis_errors_.begin(), odrive_axis_errors_.end(), 0u);
+  std::fill(tx_fail_counts_.begin(), tx_fail_counts_.end(), 0u);
+  std::fill(
+    last_heartbeat_rx_s_.begin(), last_heartbeat_rx_s_.end(),
+    std::numeric_limits<double>::quiet_NaN());
+  std::fill(
+    last_encoder_rx_s_.begin(), last_encoder_rx_s_.end(),
+    std::numeric_limits<double>::quiet_NaN());
+  std::fill(
+    last_torque_rx_s_.begin(), last_torque_rx_s_.end(),
+    std::numeric_limits<double>::quiet_NaN());
+  std::fill(hw_commands_.begin(), hw_commands_.end(), std::numeric_limits<double>::quiet_NaN());
+  std::fill(
+    prev_hw_commands_.begin(), prev_hw_commands_.end(),
+    std::numeric_limits<double>::quiet_NaN());
+
   if (encoder_spi_fd_ < 0) {
     if (command_only_mode_) {
       RCLCPP_INFO(rclcpp::get_logger("ZeusSystemHardware"), "Hardware activated in command-only mode");
@@ -386,8 +499,18 @@ hardware_interface::CallbackReturn ZeusSystemHardware::on_deactivate(
 }
 
 hardware_interface::return_type ZeusSystemHardware::read(
-  const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
+  const rclcpp::Time & time, const rclcpp::Duration & /*period*/)
 {
+  now_s_ = time.seconds();
+
+  // Grace-init: staleness clocks start at the first read() cycle, so ODrives that
+  // are still booting get HEARTBEAT_TIMEOUT_S / TELEMETRY_TIMEOUT_S before flagging.
+  for (std::size_t i = 0; i < last_heartbeat_rx_s_.size(); ++i) {
+    if (std::isnan(last_heartbeat_rx_s_[i])) {last_heartbeat_rx_s_[i] = now_s_;}
+    if (std::isnan(last_encoder_rx_s_[i])) {last_encoder_rx_s_[i] = now_s_;}
+    if (std::isnan(last_torque_rx_s_[i])) {last_torque_rx_s_[i] = now_s_;}
+  }
+
   // Always drain CAN telemetry frames so load_encoder_position and torque_estimate
   // are populated even when running in command_only_mode (no SPI encoders connected).
   read_odrive_can_telemetry();
@@ -398,6 +521,7 @@ hardware_interface::return_type ZeusSystemHardware::read(
         hw_states_[i] = hw_commands_[i];
       }
     }
+    update_actuator_faults();
     return hardware_interface::return_type::OK;
   }
 
@@ -422,12 +546,28 @@ hardware_interface::return_type ZeusSystemHardware::read(
     read_gpio_switches();
   }
 
+  update_actuator_faults();
+
   return hardware_interface::return_type::OK;
 }
 
 hardware_interface::return_type ZeusSystemHardware::write(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
 {
+  if (estop_latched_) {
+    // Full stop: command IDLE (torque off) to every axis for the first few cycles,
+    // then send nothing at all. Halting the Set_Input_Pos stream also trips each
+    // ODrive's own 3 ms CAN watchdog, so torque dies even if IDLE frames are lost.
+    if (estop_idle_resend_cycles_ > 0) {
+      --estop_idle_resend_cycles_;
+      for (std::size_t i = 0; i < info_.joints.size(); ++i) {
+        auto & can_driver = use_can0_for_joint(i) ? can0_driver_ : can1_driver_;
+        can_driver.send_axis_state(node_id_for_joint(i), ODRIVE_AXIS_STATE_IDLE);
+      }
+    }
+    return hardware_interface::return_type::OK;
+  }
+
   for (std::size_t i = 0; i < info_.joints.size(); ++i) {
     if (std::isnan(hw_commands_[i])) {
       continue;  // forward_command_controller publishes NaN until the first command arrives
@@ -447,7 +587,11 @@ hardware_interface::return_type ZeusSystemHardware::write(
     auto & can_driver = use_can0_for_joint(i) ? can0_driver_ : can1_driver_;
     const uint32_t node_id = node_id_for_joint(i);
 
-    can_driver.send_position_target(node_id, static_cast<float>(hw_commands_[i]), vel_ff);
+    // Consecutive-failure counter feeds the FAULT_TX_FAILING bit; a single dropped
+    // frame on a saturated bus is tolerated, TX_FAIL_THRESHOLD in a row is not.
+    const bool sent =
+      can_driver.send_position_target(node_id, static_cast<float>(hw_commands_[i]), vel_ff);
+    tx_fail_counts_[i] = sent ? 0u : std::min(tx_fail_counts_[i] + 1u, TX_FAIL_THRESHOLD);
   }
 
   return hardware_interface::return_type::OK;
@@ -539,9 +683,114 @@ void ZeusSystemHardware::handle_odrive_can_frame(const struct canfd_frame & fram
 
   if (command_id == zeus_can_interface::ODESC_CMD_GET_ENCODER_ESTIMATES) {
     odrive_load_encoder_positions_[joint_index] = read_float32_le(&frame.data[0]);
+    last_encoder_rx_s_[joint_index] = now_s_;
   } else if (command_id == zeus_can_interface::ODESC_CMD_GET_TORQUES) {
     odrive_torque_estimates_[joint_index] = read_float32_le(&frame.data[4]);
+    last_torque_rx_s_[joint_index] = now_s_;
+  } else if (command_id == zeus_can_interface::ODESC_CMD_HEARTBEAT) {
+    // Heartbeat payload: bytes 0-3 = Axis_Error (uint32 LE), byte 4 = Axis_State.
+    odrive_axis_errors_[joint_index] = read_uint32_le(&frame.data[0]);
+    odrive_axis_states_[joint_index] = frame.data[4];
+    last_heartbeat_rx_s_[joint_index] = now_s_;
   }
+}
+
+void ZeusSystemHardware::update_actuator_faults()
+{
+  std::size_t first_faulted_joint = actuator_faults_.size();
+  bool all_healthy = true;
+
+  for (std::size_t i = 0; i < actuator_faults_.size(); ++i) {
+    uint8_t mask = 0;
+
+    if (now_s_ - last_heartbeat_rx_s_[i] > HEARTBEAT_TIMEOUT_S) {
+      mask |= FAULT_HEARTBEAT_STALE;
+    }
+    if (now_s_ - last_encoder_rx_s_[i] > TELEMETRY_TIMEOUT_S ||
+        now_s_ - last_torque_rx_s_[i] > TELEMETRY_TIMEOUT_S)
+    {
+      mask |= FAULT_TELEMETRY_STALE;
+    }
+    if (odrive_axis_errors_[i] != 0u) {
+      mask |= FAULT_AXIS_ERROR;
+    }
+    if (tx_fail_counts_[i] >= TX_FAIL_THRESHOLD) {
+      mask |= FAULT_TX_FAILING;
+    }
+
+    actuator_faults_[i] = static_cast<double>(mask);
+
+    if (mask != 0u) {
+      all_healthy = false;
+      if (first_faulted_joint == actuator_faults_.size()) {
+        first_faulted_joint = i;
+      }
+    }
+
+    // Edge-triggered logging keeps the 1 kHz loop quiet: one line per transition.
+    if (mask != prev_fault_masks_[i]) {
+      log_fault_transition(i, mask);
+      prev_fault_masks_[i] = mask;
+    }
+  }
+
+  // The full-stop gate arms once every joint has been healthy at the same time,
+  // so a late-booting ODrive during bringup doesn't trip it before the robot
+  // has ever been commandable.
+  if (!fault_gate_armed_ && all_healthy && !actuator_faults_.empty()) {
+    fault_gate_armed_ = true;
+    RCLCPP_INFO(
+      rclcpp::get_logger("ZeusSystemHardware"),
+      "Fault gate ARMED: all %zu joints healthy — any actuator_fault now full-stops all joints",
+      actuator_faults_.size());
+  }
+
+  if (fault_gate_armed_ && !estop_latched_ && !all_healthy) {
+    estop_latched_ = true;
+    estop_idle_resend_cycles_ = ESTOP_IDLE_RESEND_CYCLES;
+    const uint8_t trigger_mask = static_cast<uint8_t>(actuator_faults_[first_faulted_joint]);
+    RCLCPP_ERROR(
+      rclcpp::get_logger("ZeusSystemHardware"),
+      "FULL STOP: %s (%s node %u) faulted (mask=0x%X, axis_error=0x%08X [%s]) — "
+      "commanding IDLE to all axes and gating all position commands. "
+      "Recover by deactivating and reactivating the hardware component.",
+      info_.joints[first_faulted_joint].name.c_str(),
+      joint_uses_can0_[first_faulted_joint] ? can0_name_.c_str() : can1_name_.c_str(),
+      joint_node_ids_[first_faulted_joint], trigger_mask,
+      odrive_axis_errors_[first_faulted_joint],
+      decode_odrive_axis_error(odrive_axis_errors_[first_faulted_joint]).c_str());
+  }
+}
+
+void ZeusSystemHardware::log_fault_transition(std::size_t joint_index, uint8_t fault_mask) const
+{
+  const char * joint_name = info_.joints[joint_index].name.c_str();
+  const char * bus = joint_uses_can0_[joint_index] ? can0_name_.c_str() : can1_name_.c_str();
+  const uint32_t node_id = joint_node_ids_[joint_index];
+
+  if (fault_mask == 0u) {
+    RCLCPP_INFO(
+      rclcpp::get_logger("ZeusSystemHardware"),
+      "%s (%s node %u): actuator fault cleared, axis_state=%s",
+      joint_name, bus, node_id, odrive_axis_state_name(odrive_axis_states_[joint_index]));
+    return;
+  }
+
+  std::string reasons;
+  if (fault_mask & FAULT_HEARTBEAT_STALE) {reasons += "HEARTBEAT_STALE|";}
+  if (fault_mask & FAULT_TELEMETRY_STALE) {reasons += "TELEMETRY_STALE|";}
+  if (fault_mask & FAULT_AXIS_ERROR) {reasons += "AXIS_ERROR|";}
+  if (fault_mask & FAULT_TX_FAILING) {reasons += "TX_FAILING|";}
+  if (!reasons.empty()) {reasons.pop_back();}
+
+  const uint32_t axis_error = odrive_axis_errors_[joint_index];
+  RCLCPP_WARN(
+    rclcpp::get_logger("ZeusSystemHardware"),
+    "%s (%s node %u) FAULT mask=0x%X [%s] axis_error=0x%08X [%s] axis_state=%u (%s)",
+    joint_name, bus, node_id, fault_mask, reasons.c_str(),
+    axis_error, decode_odrive_axis_error(axis_error).c_str(),
+    odrive_axis_states_[joint_index],
+    odrive_axis_state_name(odrive_axis_states_[joint_index]));
 }
 
 std::size_t ZeusSystemHardware::joint_index_for_can_node(uint32_t node_id, bool uses_can0) const

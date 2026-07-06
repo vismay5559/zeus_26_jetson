@@ -131,7 +131,7 @@ ROS 2 control vocabulary:
 
 ---
 
-## Interface Count: 38 state + 10 command
+## Interface Count: 48 state + 10 command
 
 ### Command Interfaces (10)
 
@@ -142,22 +142,23 @@ joint_1/target_actuator_angle
 joint_9/target_actuator_angle
 ```
 
-### State Interfaces (38)
+### State Interfaces (48)
 
 ```
-SEA joints — after_spring_angle + load_encoder_position + torque_estimate (4 joints × 3 = 12):
-  joint_0/after_spring_angle   joint_0/load_encoder_position   joint_0/torque_estimate
-  joint_2/after_spring_angle   joint_2/load_encoder_position   joint_2/torque_estimate
-  joint_5/after_spring_angle   joint_5/load_encoder_position   joint_5/torque_estimate
-  joint_7/after_spring_angle   joint_7/load_encoder_position   joint_7/torque_estimate
+SEA joints — after_spring_angle + load_encoder_position + torque_estimate + actuator_fault
+(4 joints × 4 = 16):
+  joint_0/after_spring_angle   joint_0/load_encoder_position   joint_0/torque_estimate   joint_0/actuator_fault
+  joint_2/after_spring_angle   joint_2/load_encoder_position   joint_2/torque_estimate   joint_2/actuator_fault
+  joint_5/after_spring_angle   joint_5/load_encoder_position   joint_5/torque_estimate   joint_5/actuator_fault
+  joint_7/after_spring_angle   joint_7/load_encoder_position   joint_7/torque_estimate   joint_7/actuator_fault
 
-QDD joints — load_encoder_position + torque_estimate only (6 joints × 2 = 12):
-  joint_1/load_encoder_position   joint_1/torque_estimate
-  joint_3/load_encoder_position   joint_3/torque_estimate
-  joint_4/load_encoder_position   joint_4/torque_estimate
-  joint_6/load_encoder_position   joint_6/torque_estimate
-  joint_8/load_encoder_position   joint_8/torque_estimate
-  joint_9/load_encoder_position   joint_9/torque_estimate
+QDD joints — load_encoder_position + torque_estimate + actuator_fault (6 joints × 3 = 18):
+  joint_1/load_encoder_position   joint_1/torque_estimate   joint_1/actuator_fault
+  joint_3/load_encoder_position   joint_3/torque_estimate   joint_3/actuator_fault
+  joint_4/load_encoder_position   joint_4/torque_estimate   joint_4/actuator_fault
+  joint_6/load_encoder_position   joint_6/torque_estimate   joint_6/actuator_fault
+  joint_8/load_encoder_position   joint_8/torque_estimate   joint_8/actuator_fault
+  joint_9/load_encoder_position   joint_9/torque_estimate   joint_9/actuator_fault
 
 IMU (10):
   imu/orientation.x   imu/orientation.y   imu/orientation.z   imu/orientation.w
@@ -239,9 +240,9 @@ Key files:
 |-------|-------------|
 | `on_init()` | Reads xacro hardware params; allocates all state/command arrays (commands initialised to NaN); detects sensor elements from URDF |
 | `on_configure()` | Opens CAN sockets, encoder SPI, IMU UART; exports GPIO pins via sysfs and pre-opens value file descriptors |
-| `on_activate()` | Marks hardware ready |
-| `read()` | 1. Reads 4 AS5048A encoders (SEA joints) → `after_spring_angle`. 2. Drains ODrive CAN frames → `load_encoder_position`, `torque_estimate` (all joints). 3. Reads BNO085 SHTP packets → IMU states. 4. Reads GPIO switches → `contact` states |
-| `write()` | For each joint: passes `hw_commands_[i]` **directly** to `send_position_target()` with velocity feedforward computed as `(cmd[n] - cmd[n-1]) × 1000 Hz`. No smoothing filter — the upstream commander already delivers a smooth 1 kHz interpolated stream. Skips joints where `hw_commands_[i]` is NaN (controller not yet active). |
+| `on_activate()` | Marks hardware ready; resets all fault-monitoring state (e-stop latch, fault gate arming, staleness clocks, TX-fail counters) and re-NaNs commands — this is the recovery path from a latched full stop |
+| `read()` | 1. Reads 4 AS5048A encoders (SEA joints) → `after_spring_angle`. 2. Drains ODrive CAN frames → `load_encoder_position`, `torque_estimate` (all joints) + heartbeat (axis_error/axis_state) with per-frame RX timestamps. 3. Reads BNO085 SHTP packets → IMU states. 4. Reads GPIO switches → `contact` states. 5. Evaluates per-joint `actuator_fault` bitmask and the full-stop fault gate |
+| `write()` | If the full-stop gate is latched: commands IDLE to all axes (first 10 cycles) then sends nothing. Otherwise, for each joint: passes `hw_commands_[i]` **directly** to `send_position_target()` with velocity feedforward computed as `(cmd[n] - cmd[n-1]) × 1000 Hz`. No smoothing filter — the upstream commander already delivers a smooth 1 kHz interpolated stream. Skips joints where `hw_commands_[i]` is NaN (controller not yet active). Consecutive send failures feed the `0x8` TX-failing fault bit. |
 | `on_deactivate()` | Stops issuing commands |
 | `on_cleanup()` | Closes all fds; unexports GPIO pins; closes SPI/CAN sockets |
 
@@ -471,8 +472,8 @@ Terminal 1: ros2 launch zeus_bringup single_joint_test.launch.py
   │
   └── spawner → joint_state_broadcaster
         Type: joint_state_broadcaster/JointStateBroadcaster
-        Reads hw_states_[]: load_encoder_position, torque_estimate, after_spring_angle.
-        Publishes /joint_states and /dynamic_joint_states at 1 kHz.
+        Reads hw_states_[]: load_encoder_position, torque_estimate, after_spring_angle,
+        actuator_fault. Publishes /joint_states and /dynamic_joint_states at 1 kHz.
 
 Terminal 2: ros2 run zeus_bringup single_joint_commander.py
   │
@@ -494,10 +495,13 @@ Terminal 2: ros2 run zeus_bringup single_joint_commander.py
 1ms tick (FIFO-50 RT thread):
 
   read()
-    └── drain CAN socket (non-blocking) for ODrive frames
-          0x009 → hw_states_[0] (load_encoder_position, velocity)
-          0x01C → hw_states_[0] (torque_estimate)
-          [SPI encoders, IMU, GPIO skipped in command_only_mode]
+    ├── drain CAN socket (non-blocking) for ODrive frames
+    │     0x001 → axis_error + axis_state (heartbeat, expected every 10 ms)
+    │     0x009 → hw_states_[0] (load_encoder_position, velocity)
+    │     0x01C → hw_states_[0] (torque_estimate)
+    │     [SPI encoders, IMU, GPIO skipped in command_only_mode]
+    └── evaluate actuator_fault bitmask + full-stop fault gate
+          (stale heartbeat/telemetry, axis_error, TX failures)
 
   update()
     ├── joint_state_broadcaster.update()
@@ -507,6 +511,7 @@ Terminal 2: ros2 run zeus_bringup single_joint_commander.py
           writes value → hw_commands_[0]
 
   write()
+    ├── fault gate latched? → send IDLE to all axes (first 10 cycles), then nothing
     └── hw_commands_[0] is not NaN?
           vel_ff = (hw_commands_[0] - prev_hw_commands_[0]) × 1000  [rev/s]
           send_position_target(node_id=0, position=hw_commands_[0], vel_ff=vel_ff)
@@ -532,6 +537,7 @@ The single joint test uses its own minimal xacro:
   <state_interface name="after_spring_angle"/>
   <state_interface name="load_encoder_position"/>
   <state_interface name="torque_estimate"/>
+  <state_interface name="actuator_fault"/>
   <param name="can_bus">can_odrive</param>
   <param name="node_id">0</param>               <!-- ODrive CAN node ID -->
 </joint>
@@ -558,7 +564,7 @@ forward_command_controller:
 joint_state_broadcaster:
   ros__parameters:
     joints: [joint_0]
-    interfaces: [after_spring_angle, load_encoder_position, torque_estimate]
+    interfaces: [after_spring_angle, load_encoder_position, torque_estimate, actuator_fault]
 ```
 
 ### Gait trajectory
@@ -591,6 +597,81 @@ odrv0.axis0.controller.config.vel_gain = 0.42         # Nm/(turn/s)
 odrv0.axis0.controller.config.vel_integrator_gain = 0.1
 odrv0.save_configuration()
 ```
+
+### ODrive CAN broadcast rates (required for fault monitoring)
+
+The hardware interface monitors each ODrive's heartbeat and telemetry freshness at
+1 kHz. For that to work, **every one of the 10 ODrives** must broadcast at these
+rates (set once per unit via odrivetool, values live in ODrive flash):
+
+```python
+# In odrivetool:
+odrv0.axis0.config.can.heartbeat_msg_rate_ms = 10   # heartbeat (0x001): axis_error + axis_state
+odrv0.axis0.config.can.encoder_msg_rate_ms   = 1    # Get_Encoder_Estimates (0x009) at 1 kHz
+odrv0.axis0.config.can.torques_msg_rate_ms   = 1    # Get_Torques (0x01C) at 1 kHz
+odrv0.save_configuration()
+```
+
+If an ODrive is swapped or re-flashed without re-applying these, its joint will
+(correctly) report stale heartbeat/telemetry faults.
+
+### Per-joint actuator_fault state interface
+
+Every joint exports an `actuator_fault` state interface, published on
+`/dynamic_joint_states` by the joint_state_broadcaster. `0.0` = healthy; any
+nonzero value is an OR'd reason bitmask:
+
+| Bit | Meaning | Trips when |
+|-----|---------|-----------|
+| `0x1` | Heartbeat stale | No heartbeat frame for > 25 ms (> 2 missed at 10 ms rate) |
+| `0x2` | Telemetry stale | No encoder estimate **or** torque frame for > 5 ms (> 5 missed 1 kHz frames) |
+| `0x4` | ODrive axis_error | Heartbeat reports a nonzero error (undervoltage, watchdog expired, DRV fault, …) |
+| `0x8` | CAN TX failing | 5 consecutive `Set_Input_Pos` send failures from `write()` |
+
+Transitions are logged once (edge-triggered, no 1 kHz spam) via `RCLCPP_WARN`
+with the raw `axis_error` hex plus a decoded breakdown (fw 0.6.x error names)
+and the current axis state, e.g.:
+
+```
+[ZeusSystemHardware]: joint_3 (can0 node 4) FAULT mask=0x5 [HEARTBEAT_STALE|AXIS_ERROR]
+  axis_error=0x01000000 [WATCHDOG_TIMER_EXPIRED] axis_state=1 (IDLE)
+```
+
+Recovery back to `0.0` is logged at INFO level. At startup the staleness clocks
+begin at the first `read()` cycle, so ODrives still booting get one full timeout
+window before being flagged.
+
+### Full-stop fault gate (any fault → all joints stop)
+
+A single faulted joint gates **all 10 joints**, not just the faulted one — a dead
+ankle with the rest of the leg still tracking a gait is worse than a coordinated
+stop. Behavior:
+
+- **Arming** — the gate arms once all 10 joints report healthy at the same time
+  (logged: `Fault gate ARMED`). Until then faults are published and warned about
+  but do not trip the stop, so launch order at bringup doesn't matter.
+- **Trip** — the moment any `actuator_fault` goes nonzero while armed, the
+  hardware interface latches a full stop (logged at ERROR with the triggering
+  joint and decoded reason): it commands `AxisState = IDLE` (torque off) to all
+  10 ODrives for 10 consecutive cycles, then stops sending CAN frames entirely.
+  Halting the `Set_Input_Pos` stream also trips each ODrive's own 3 ms CAN
+  watchdog — torque dies on every axis even if the IDLE frames are lost.
+- **Latched** — the stop does not auto-clear when the fault clears. Recover by
+  cycling the hardware component:
+
+  ```bash
+  ros2 control set_hardware_component_state ZeusSystem inactive
+  ros2 control set_hardware_component_state ZeusSystem active
+  ```
+
+  On reactivation all fault state is reset, commands are re-NaN'd (nothing is
+  sent until the commander publishes fresh targets), the gate re-arms only once
+  every joint is healthy again, and the ODrives must be put back into
+  CLOSED_LOOP_CONTROL by the commander before motion resumes.
+
+IDLE (coast) is used rather than position-hold deliberately: holding would
+require continuing to trust the exact command/telemetry path that just proved
+unhealthy.
 
 ### Step-by-step: bring up and run
 
@@ -670,7 +751,7 @@ ros2 launch zeus_sensor_fusion sensor_fusion.launch.py
 ### 4. Check everything started correctly
 
 ```bash
-ros2 control list_hardware_interfaces    # expect 38 state + 10 command
+ros2 control list_hardware_interfaces    # expect 48 state + 10 command
 ros2 control list_controllers
 ros2 topic echo /zeus/estimated_height
 ros2 topic echo /dynamic_joint_states

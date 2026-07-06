@@ -10,9 +10,19 @@ find_package(ament_cmake REQUIRED)
 
 # Copy necessary files to designated locations in the project
 install (
-  DIRECTORY launch meshes urdf rviz
+  DIRECTORY launch urdf
   DESTINATION share/${PROJECT_NAME}
 )
+
+# meshes/ and rviz/ don't exist yet — install them once they're added
+foreach(optional_dir meshes rviz)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${optional_dir})
+    install(
+      DIRECTORY ${optional_dir}
+      DESTINATION share/${PROJECT_NAME}
+    )
+  endif()
+endforeach()
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
